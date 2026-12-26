@@ -15,10 +15,12 @@
 //    remaining parts and executed the write, which commits partial data. The
 //    rest of that long write is dropped now and the prepared writes are
 //    cancelled.
-// 4. Handle ranges: noble trusts every entry of a "read by type" response. A
-//    device that ignores the end handle of the request also returns what
-//    follows, so noble listed the characteristics of later services under every
-//    service before them. Entries outside the requested range are dropped now.
+// 4. Encryption: when the link becomes encrypted, noble sends the pending
+//    request again, which is right only if the device rejected it for missing
+//    encryption. If the encryption was started otherwise, the device answers
+//    both copies, and from then on every response completes the request after
+//    the one it belongs to: the service discovery listed characteristics under
+//    the wrong service. Only a rejected request is sent again now.
 //
 // The patch touches private prototypes of noble. It checks them first and
 // leaves noble alone if they changed; the proxy then works as before (errors
@@ -31,11 +33,8 @@ exports.getHciGatt = getHciGatt;
 const ATT_CID = 0x0004;
 const ATT_OP_ERROR = 0x01;
 const ATT_OP_MTU_RESP = 0x03;
-const ATT_OP_READ_BY_TYPE_REQ = 0x08;
-const ATT_OP_READ_BY_TYPE_RESP = 0x09;
 const ATT_ECODE_AUTHENTICATION = 0x05;
 const ATT_ECODE_AUTHORIZATION = 0x08;
-const ATT_ECODE_ATTR_NOT_FOUND = 0x0a;
 const ATT_ECODE_INSUFF_ENC = 0x0f;
 /** Smallest ATT MTU of every BLE link. */
 exports.ATT_DEFAULT_MTU = 23;
@@ -65,40 +64,6 @@ const ATT_ERROR_NAMES = {
 function attErrorText(code) {
     const name = ATT_ERROR_NAMES[code] || (code >= 0x80 ? 'application error' : 'unknown');
     return `ATT error 0x${code.toString(16).padStart(2, '0')} (${name})`;
-}
-/**
- * Drop the entries of a "read by type" response whose handle is outside the
- * range of the request. If none is left, the answer is the one the device should
- * have given: "attribute not found", which also ends noble's discovery.
- */
-function dropOutOfRange(request, response) {
-    // Request: opcode, start handle, end handle, type. Response: opcode, entry length, entries (handle, value).
-    if (request[0] !== ATT_OP_READ_BY_TYPE_REQ || request.length < 7 || response[0] !== ATT_OP_READ_BY_TYPE_RESP) {
-        return response;
-    }
-    const size = response[1];
-    if (!(size >= 2)) {
-        return response;
-    }
-    const start = request.readUInt16LE(1);
-    const end = request.readUInt16LE(3);
-    const entries = [];
-    let dropped = false;
-    for (let offset = 2; offset + size <= response.length; offset += size) {
-        const handle = response.readUInt16LE(offset);
-        if (handle >= start && handle <= end) {
-            entries.push(response.subarray(offset, offset + size));
-        }
-        else {
-            dropped = true;
-        }
-    }
-    if (!dropped) {
-        return response;
-    }
-    return entries.length
-        ? Buffer.concat([response.subarray(0, 2), ...entries])
-        : Buffer.from([ATT_OP_ERROR, request[0], request[1], request[2], ATT_ECODE_ATTR_NOT_FOUND]);
 }
 /** Start the next queued commands, the way noble does after a response. */
 function startQueued(gatt) {
@@ -134,6 +99,7 @@ function applyNobleHciPatch(gattPrototype) {
         '_queueCommand',
         'longWrite',
         'onAclStreamData',
+        'onAclStreamEncrypt',
         'executeWriteRequest',
         'writeAtt',
         'emit',
@@ -145,6 +111,8 @@ function applyNobleHciPatch(gattPrototype) {
     const longWrites = new WeakMap();
     // Commands the patch queues itself: their errors are nobody's business.
     const internal = new WeakSet();
+    // Requests the device rejected until the link is encrypted.
+    const awaitingEncryption = new WeakSet();
     const originalLongWrite = proto.longWrite;
     const originalOnAclStreamData = proto.onAclStreamData;
     proto.exchangeMtu = function () {
@@ -175,9 +143,6 @@ function applyNobleHciPatch(gattPrototype) {
     };
     proto.onAclStreamData = function (cid, data) {
         const cmd = this._currentCommand;
-        if (cid === ATT_CID && cmd?.callback && Buffer.isBuffer(data)) {
-            data = dropOutOfRange(cmd.buffer, data);
-        }
         if (cid !== ATT_CID ||
             !cmd ||
             !cmd.callback ||
@@ -191,7 +156,8 @@ function applyNobleHciPatch(gattPrototype) {
         const code = data[4];
         if ((code === ATT_ECODE_AUTHENTICATION || code === ATT_ECODE_AUTHORIZATION || code === ATT_ECODE_INSUFF_ENC) &&
             this._security !== 'medium') {
-            // noble encrypts the link and sends the request again
+            // noble encrypts the link, then the request is sent again (onAclStreamEncrypt)
+            awaitingEncryption.add(cmd.buffer);
             originalOnAclStreamData.call(this, cid, data);
             return;
         }
@@ -221,6 +187,16 @@ function applyNobleHciPatch(gattPrototype) {
         }
         finally {
             startQueued(this);
+        }
+    };
+    proto.onAclStreamEncrypt = function (encrypt) {
+        if (!encrypt) {
+            return;
+        }
+        this._security = 'medium';
+        const pending = this._currentCommand?.buffer;
+        if (pending && awaitingEncryption.delete(pending)) {
+            this.writeAtt(pending);
         }
     };
     Object.defineProperty(proto, PATCHED, { value: true });
