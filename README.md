@@ -42,6 +42,13 @@ use only remote radios and receivers of other adapters (see below) — then the
 gateway needs no Bluetooth on the host at all. The **Diagnostics** tab offers a one-shot scan to verify the
 controller and a status button showing active subscriptions and radios.
 
+On Linux, **Enable persistent BLE bonding** is an explicit opt-in (off by
+default). With it off, the gateway keeps its existing in-process Bluetooth
+controller and does not advertise the `gattBonding` capability. Enable it only
+if a subscribing adapter needs Bluetooth pairing. It runs the local raw HCI
+controller in an isolated worker so BlueZ can temporarily take over for an
+authorized pairing request. It does not affect remote radios.
+
 ## Remote radios
 
 An app can scan for the gateway: ioBroker.visu for Android does it while it is
@@ -216,6 +223,7 @@ This optional feature reads the operating system's pairing status on the selecte
 local controller using `busctl`. An unknown device, unavailable BlueZ service,
 missing property, or inaccessible system bus is reported as unavailable, not
 unpaired. It does not scan or connect to a device, pair it, or change settings.
+
 ### `gattBond` (optional local Linux + BlueZ)
 
 ```js
@@ -228,7 +236,8 @@ sendTo('ble-gateway.0', 'gattBond', {
 // {ok: true, paired: true, bonded: true, newlyBonded: true}
 ```
 
-Check `getStatus.features` for `gattBonding`. This is not supported on remote
+Check `getStatus.features` for `gattBonding` and enable persistent BLE bonding
+in the gateway's Main settings if needed. This is not supported on remote
 radios, HCI user-channel controllers, or hosts without the optional BlueZ D-Bus
 dependency. The caller must receive a recent matching local advertisement and
 obtain explicit user consent before requesting pairing. Existing persistent
@@ -242,11 +251,18 @@ Pairing uses a short-lived BlueZ agent scoped to exactly the selected peripheral
 There is no automatic pairing, default agent, sudo, removal of bonds, or WLAN
 change. The temporary, bounded pairable window is only enabled when explicitly
 requested, and the previous settings are restored. An unknown device is verified
-by a fresh local BlueZ discovery. If cleanup or the raw HCI worker restart cannot be
-verified, the gateway returns `BONDING_RECOVERY_REQUIRED` and does not reopen the
-local controller until the host is checked and the gateway restarted. Allow up
-to 120 seconds for the request/reply. On an unsupported host, use the operating
-system's Bluetooth tools explicitly.
+by a fresh local BlueZ discovery. A successfully verified persistent bond is
+reported as successful even if another BlueZ client starts scanning or connects
+a different device during pairing. Once the gateway has verified its own
+cleanup, it waits in the background for the controller to become idle and then
+resumes local operation without interrupting the other client. Local
+subscriptions are retained and remote radios remain available.
+
+If the gateway cannot verify teardown of its own pairing or worker, it reports
+`BONDING_RECOVERY_REQUIRED` and keeps the local controller blocked until the host
+is checked and the gateway restarted. Allow up to 120 seconds for the
+request/reply. On an unsupported host or with bonding disabled, use the
+operating system's Bluetooth tools explicitly.
 
 ### `getStatus`
 ```js
@@ -424,6 +440,22 @@ try {
 `conn.subscribe(characteristic, onData, { service, passive })` also takes the
 service UUID as plain string, like before.
 
+The helper also provides typed `gattBondingStatus(address)` and
+`gattBond(address, options)` methods. Use them only for the selected local
+device; a new bond requires a recent matching local advertisement and explicit
+user consent. Unsupported gateways reject these operations with
+`BONDING_UNAVAILABLE` without attempting pairing.
+
+```ts
+const status = await this.ble.gattBondingStatus('aa:bb:cc:dd:ee:ff');
+if (!status.paired && !status.bonded && userConfirmedPairing) {
+    await this.ble.gattBond('aa:bb:cc:dd:ee:ff', {
+        confirm: true,
+        allowTemporaryPairable: false,
+    });
+}
+```
+
 ## States
 
 | State                | Type    | Description                              |
@@ -449,7 +481,7 @@ service UUID as plain string, like before.
    ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
-- (Voodoo2man) Added optional persistent BLE bonding for compatible clients on Linux, preserved active GATT connections, and restored explicitly requested MTUs on late native connections.
+* (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
 * (@Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
 * (@GermanBluefox) The connection indicator turns green again when a lost Bluetooth controller is back; before, it stayed red until the next subscription
 * (@GermanBluefox) GATT on the own controller: a request is no longer sent twice when the link becomes encrypted while it is pending; the answers were then assigned to the wrong requests, and the service discovery listed characteristics under a wrong service (seen with an Easee charger)

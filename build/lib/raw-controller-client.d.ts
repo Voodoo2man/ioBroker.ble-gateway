@@ -1,4 +1,5 @@
 import { type ChildProcess } from 'node:child_process';
+import type { Writable } from 'node:stream';
 import type { GattProxy } from './gatt-proxy';
 import type { GattMethod } from './raw-controller-worker';
 import type { AdvertisementHandler } from './scanner';
@@ -26,8 +27,10 @@ export interface RawControllerHost {
 export declare class RawControllerClient implements LocalGatt, LocalScanner {
     private readonly host;
     private readonly launch;
+    private readonly stderr;
     private child?;
     private expectedExit;
+    private reportingLoss;
     private pending;
     private counter;
     private connectionIdOffset;
@@ -37,7 +40,7 @@ export declare class RawControllerClient implements LocalGatt, LocalScanner {
     private connections;
     private onAdvertisement?;
     private lastAdvertisement;
-    constructor(host: RawControllerHost, launch?: (hci: number, connectionIdOffset: number) => ChildProcess);
+    constructor(host: RawControllerHost, launch?: (hci: number, connectionIdOffset: number) => ChildProcess, stderr?: Writable);
     open(hci: number): Promise<void>;
     get size(): number;
     list(): GattConnectionInfo[];

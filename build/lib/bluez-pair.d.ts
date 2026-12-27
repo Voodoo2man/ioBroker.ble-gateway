@@ -9,6 +9,8 @@ export interface PairDiagnostic {
     detail?: string;
 }
 export interface PairOptions {
+    /** Controller identity from the preflight, to detect hci index reuse. */
+    controllerAddress?: string;
     name?: string;
     allowTemporaryPairable?: boolean;
     signal?: AbortSignal;
@@ -18,9 +20,11 @@ export interface PairResult {
     paired: boolean;
     bonded: boolean;
     newlyBonded: boolean;
+    /** Internal handover state; not part of the gateway response. */
+    resumeDeferred?: true;
 }
 /** Read-only preflight before releasing the raw worker. Never starts BlueZ or discovery. */
-export declare function assertBluezControllerIdle(hci: number, dbusFactory?: () => typeof Dbus): Promise<void>;
+export declare function assertBluezControllerIdle(hci: number, dbusFactory?: () => typeof Dbus, signal?: AbortSignal, expectedAddress?: string): Promise<string>;
 /**
  * Pair a single, freshly discovered peripheral on an idle local controller.
  * The optional D-Bus factory is injectable for unit tests; production loads lazily.

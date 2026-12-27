@@ -201,6 +201,71 @@ describe('suppliers in the adapter', () => {
         ]);
     });
 
+    it('uses the existing in-process controller path unless Linux bonding is explicitly enabled', async () => {
+        const statusModule = require('../../build/lib/bonding-status');
+        const originalStatus = statusModule.bondingStatus;
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+        const originalChannel = process.env.HCI_CHANNEL_USER;
+        const originalReportAll = process.env.NOBLE_REPORT_ALL_HCI_EVENTS;
+        const noblePath = require.resolve('@stoprocent/noble');
+        const originalNoble = require.cache[noblePath];
+        try {
+            Object.defineProperty(process, 'platform', {value: 'linux', configurable: true});
+            delete process.env.HCI_CHANNEL_USER;
+            delete adapter.useIsolatedController; // exercise the actual method, not the fixture shim
+            adapter.config.hciDevice = 0;
+            let calls = 0;
+            statusModule.bondingStatus = async () => {calls++; return {ok: true, paired: false, bonded: false};};
+            for (const value of [undefined, false, 'true', 1]) {
+                adapter.config.enableBonding = value;
+                expect(adapter.useIsolatedController()).to.equal(false);
+                expect((await message('client.0', 'getStatus', {})).features).not.to.include('gattBonding');
+                expect((await message('client.0', 'getStatus', {})).features).to.include('gattBondingStatus');
+                expect((await message('client.0', 'gattBond', {address: ADDRESS, confirm: true})).code).to.equal('BONDING_UNAVAILABLE');
+            }
+            expect(calls).to.equal(0); // disabled Pair cannot even invoke BlueZ status
+            const nativeFixture = new EventEmitter();
+            nativeFixture.state = 'poweredOn';
+            let inProcess = 0;
+            require.cache[noblePath] = {id: noblePath, loaded: true, exports: {
+                withBindings: (binding, options) => {
+                    expect(binding).to.equal('hci');
+                    expect(options.deviceId).to.equal(0);
+                    inProcess++;
+                    return nativeFixture;
+                },
+            }};
+            adapter.patchNoble = () => {};
+            adapter.openIsolatedController = async () => {throw Error('disabled opt-in must not open a worker');};
+            delete adapter.config.enableBonding;
+            await adapter.ensureNoble(0);
+            expect(inProcess).to.equal(1);
+            expect(adapter.noble).to.equal(nativeFixture);
+            expect(adapter.rawWorker).to.equal(undefined);
+            expect(await message('client.0', 'gattBondingStatus', {address: ADDRESS})).to.deep.equal({ok: true, paired: false, bonded: false});
+            expect(calls).to.equal(1);
+            adapter.config.enableBonding = true;
+            expect(adapter.useIsolatedController()).to.equal(true);
+            adapter.config.hciDevice = 'none';
+            expect(adapter.useIsolatedController()).to.equal(false);
+            adapter.config.hciDevice = 0;
+            process.env.HCI_CHANNEL_USER = '1';
+            expect(adapter.useIsolatedController()).to.equal(false);
+            delete process.env.HCI_CHANNEL_USER;
+            Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true});
+            expect(adapter.useIsolatedController()).to.equal(false);
+        } finally {
+            statusModule.bondingStatus = originalStatus;
+            Object.defineProperty(process, 'platform', originalPlatform);
+            if (originalChannel === undefined) delete process.env.HCI_CHANNEL_USER;
+            else process.env.HCI_CHANNEL_USER = originalChannel;
+            if (originalReportAll === undefined) delete process.env.NOBLE_REPORT_ALL_HCI_EVENTS;
+            else process.env.NOBLE_REPORT_ALL_HCI_EVENTS = originalReportAll;
+            if (originalNoble) require.cache[noblePath] = originalNoble;
+            else delete require.cache[noblePath];
+        }
+    });
+
     describe('explicit local controller bonding handover', () => {
         const bluez = require('../../build/lib/bluez-pair');
         const statusModule = require('../../build/lib/bonding-status');
@@ -221,6 +286,7 @@ describe('suppliers in the adapter', () => {
             releasePair = undefined;
             scanning = true;
             adapter.config.hciDevice = 0;
+            adapter.config.enableBonding = true;
             adapter.canBond = () => true;
             adapter.useIsolatedController = () => true;
             adapter.currentHci = 0;
@@ -242,7 +308,7 @@ describe('suppliers in the adapter', () => {
             };
             adapter.noble = adapter.rawWorker = adapter.scanner = adapter.gatt = worker;
             statusModule.bondingStatus = async () => ({ok: true, paired: false, bonded: false});
-            bluez.assertBluezControllerIdle = async () => { steps.push('preflight'); };
+            bluez.assertBluezControllerIdle = async () => { steps.push('preflight'); return '01:02:03:04:05:06'; };
             bluez.pairLocalBluez = async (hci, address, options) => {
                 expect(hci).to.equal(0);
                 expect(address).to.equal(ADDRESS);
@@ -260,6 +326,7 @@ describe('suppliers in the adapter', () => {
             bluez.assertBluezControllerIdle = originalPreflight;
             statusModule.bondingStatus = originalStatus;
             releasePair?.();
+            adapter.cancelRawResume();
         });
 
         it('returns existing bonds without releasing other GATT work or scan subscriptions', async () => {
@@ -307,7 +374,7 @@ describe('suppliers in the adapter', () => {
             expect((await pairing).newlyBonded).to.equal(true);
             expect((await late).ok).to.equal(true);
             expect((await cancelled).error).to.include('Unsubscribed');
-            expect(steps.slice(0, 5)).to.deep.equal(['preflight', 'release', 'pair', 'open', 'scan']);
+            expect(steps.slice(0, 6)).to.deep.equal(['preflight', 'release', 'pair', 'preflight', 'open', 'scan']);
             expect(adapter.subscriptions.has('owner.0::s')).to.equal(true);
             expect(adapter.subscriptions.has('late.0::s')).to.equal(true);
             expect(adapter.subscriptions.has('cancel.0::s')).to.equal(false);
@@ -385,6 +452,149 @@ describe('suppliers in the adapter', () => {
             adapter.controllerProbePending = 1;
             expect((await message('owner.0', 'gattBond', request)).code).to.equal('BONDING_BUSY');
             expect(steps).to.deep.equal([]);
+        });
+
+        describe('deferred resume after verified external BlueZ activity', () => {
+            let resumeTimer;
+            const busy = () => Object.assign(new Error('external activity'), {code: 'BONDING_BUSY'});
+            const defer = async (failure = false) => {
+                bluez.pairLocalBluez = async () => {
+                    steps.push('pair');
+                    if (failure) throw Object.assign(new Error('pair failed'), {code: 'BONDING_FAILED', resumeDeferred: true});
+                    return {paired: true, bonded: true, newlyBonded: true, resumeDeferred: true};
+                };
+                return message('owner.0', 'gattBond', request);
+            };
+            const tick = async () => {
+                const next = resumeTimer;
+                expect(next).to.not.equal(undefined);
+                resumeTimer = undefined;
+                next();
+                await adapter.rawResumeTask;
+            };
+            beforeEach(() => {
+                resumeTimer = undefined;
+                adapter.delay = async () => {}; // fake js-controller delay for the remote-only diagnostic
+                const originalSetTimeout = adapter.setTimeout.bind(adapter);
+                const originalClearTimeout = adapter.clearTimeout.bind(adapter);
+                const timer = {};
+                adapter.setTimeout = (cb, ms) => {
+                    if (ms === 2000) {
+                        expect(resumeTimer).to.equal(undefined);
+                        resumeTimer = cb;
+                        return timer;
+                    }
+                    return originalSetTimeout(cb, ms);
+                };
+                adapter.clearTimeout = value => {
+                    if (value === timer) resumeTimer = undefined;
+                    else originalClearTimeout(value);
+                };
+            });
+            it('successfully reports a new bond and retries read-only during 3 or 10 second foreign activity', async () => {
+                for (const busyPolls of [1, 4]) {
+                    if (busyPolls > 1) {
+                        await message('owner.0', 'unsubscribe', {subscriptionId: 's'});
+                        await subscribe('owner.0', {macs: [ADDRESS]});
+                        adapter.handleAdvertisement({address: ADDRESS, addressType: 'public', rssi: -50, localName: 'Fixture', connectable: true});
+                        bluez.assertBluezControllerIdle = async () => {steps.push('preflight'); return '01:02:03:04:05:06';};
+                        steps.length = 0;
+                    }
+                    expect(await defer()).to.deep.equal({ok: true, paired: true, bonded: true, newlyBonded: true});
+                    expect(steps).to.deep.equal(['preflight', 'release', 'pair']);
+                    expect(adapter.states.get(`${NS}.info.connection`)).to.equal(false);
+                    bluez.assertBluezControllerIdle = async () => {steps.push('busy-read'); throw busy();};
+                    for (let i = 0; i < busyPolls; i++) await tick();
+                    expect(steps.filter(s => s === 'busy-read')).to.have.length(busyPolls);
+                    expect(steps).not.to.include('open');
+                    expect((await subscribe('late.0', {macs: [ADDRESS]})).ok).to.equal(true);
+                    await deliver('esphome.0', 'foreign', [h5075(-50)]);
+                    expect(packets('late.0')).not.to.be.empty;
+                    expect((await message('owner.0', 'gattConnect', {address: ADDRESS, radio: 'local'})).code).to.equal('BONDING_BUSY');
+                    const remoteAddress = '11:22:33:44:55:66';
+                    await registerApp('remote', {gatt: true, key: 'synthetic-radio-key-1234'});
+                    adapter.gattAllowed.add('remote');
+                    adapter.radioGatt.connect = async (_owner, radio, payload) => {
+                        expect(radio.id).to.equal('remote');
+                        expect(payload.address).to.equal(remoteAddress);
+                        return {connectionId: 'remote-fixture', address: remoteAddress, radio: 'remote', characteristics: [], mtu: 23};
+                    };
+                    expect((await message('owner.0', 'gattConnect', {address: remoteAddress, radio: 'remote'})).ok).to.equal(true);
+                    expect((await message('owner.0', 'scan', {duration: 1})).code).to.equal('BONDING_BUSY');
+                    expect(await message('owner.0', 'listHciAdapters', {})).to.deep.equal([]);
+                    expect(await message('owner.0', 'scan', {hciDevice: 'none', duration: 1})).to.be.an('array');
+                    bluez.assertBluezControllerIdle = async () => {steps.push('idle-read'); return '01:02:03:04:05:06';};
+                    await tick();
+                    expect(steps.slice(-3)).to.deep.equal(['idle-read', 'open', 'scan']);
+                    expect(adapter.rawResumeDeferred).to.equal(undefined);
+                    expect(adapter.states.get(`${NS}.info.connection`)).to.equal(true);
+                    expect(resumeTimer).to.equal(undefined);
+                    expect(adapter.rawRecoveryRequired).to.equal(false);
+                }
+            });
+            it('preserves failed pairing results without leaking internal deferred state, and does not scan after last unsubscribe', async () => {
+                expect(await defer(true)).to.deep.equal({error: 'pair failed', code: 'BONDING_FAILED'});
+                await message('owner.0', 'unsubscribe', {subscriptionId: 's'});
+                expect(adapter.subscriptions.size).to.equal(0);
+                await tick();
+                expect(steps).to.include('open');
+                expect(scanning).to.equal(false);
+                expect(adapter.rawResumeDeferred).to.equal(undefined);
+            });
+            it('does not start scanning when the last subscriber leaves while reopening the worker', async () => {
+                await defer();
+                let finishOpen;
+                worker.open = async () => {steps.push('open'); await new Promise(resolve => {finishOpen = resolve;});};
+                const pending = tick();
+                while (!finishOpen) await new Promise(resolve => setImmediate(resolve));
+                await message('owner.0', 'unsubscribe', {subscriptionId: 's'});
+                finishOpen();
+                await pending;
+                expect(steps).not.to.include('scan');
+                expect(scanning).to.equal(false);
+                expect(adapter.rawResumeDeferred).to.equal(undefined);
+            });
+            it('reconciles an unsubscribe racing worker scan start and stops without local scan demand', async () => {
+                await defer();
+                let finishStart;
+                worker.start = async () => { scanning = true; await new Promise(resolve => {finishStart = resolve;}); };
+                const pending = tick();
+                while (!finishStart) await new Promise(resolve => setImmediate(resolve));
+                await message('owner.0', 'unsubscribe', {subscriptionId: 's'});
+                finishStart();
+                await pending;
+                expect(scanning).to.equal(false);
+                expect(adapter.rawResumeDeferred).to.equal(undefined);
+            });
+            it('cancels a pending status read on unload and never opens afterward', async () => {
+                await defer();
+                let signal;
+                bluez.assertBluezControllerIdle = async (_hci, _factory, abortSignal) => {
+                    signal = abortSignal;
+                    await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
+                    throw Error('aborted');
+                };
+                const pending = tick();
+                while (!signal) await new Promise(resolve => setImmediate(resolve));
+                await new Promise(resolve => adapter.options.unload(resolve));
+                await pending;
+                expect(signal.aborted).to.equal(true);
+                expect(steps).not.to.include('open');
+                expect(resumeTimer).to.equal(undefined);
+            });
+            it('keeps waiting through temporary BlueZ status errors and quarantines worker reopening failure', async () => {
+                await defer();
+                bluez.assertBluezControllerIdle = async () => {throw Object.assign(Error('unknown'), {code: 'BONDING_UNAVAILABLE'});};
+                await tick();
+                expect(steps).not.to.include('open');
+                expect(adapter.rawRecoveryRequired).to.equal(false);
+                expect(resumeTimer).to.not.equal(undefined);
+                bluez.assertBluezControllerIdle = async () => '01:02:03:04:05:06';
+                worker.open = async () => {throw Error('worker open failed');};
+                await tick();
+                expect(adapter.rawRecoveryRequired).to.equal(true);
+                expect(resumeTimer).to.equal(undefined);
+            });
         });
 
         it('returns explicit recovery-required on unverified pairing cleanup or raw restart', async () => {

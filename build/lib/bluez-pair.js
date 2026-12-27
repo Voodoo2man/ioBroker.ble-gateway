@@ -46,6 +46,8 @@ const SAFE_DBUS_ERRORS = new Set([
 const SAFE_DETAILS = [
     ['active or unverified BlueZ connection', 'active or unverified BlueZ link'],
     ['already discovering devices', 'BlueZ discovery still active'],
+    ['external discovery or connections', 'external BlueZ discovery or connection'],
+    ['controller identity unavailable or changed', 'selected controller identity unavailable or changed'],
     ['Selected BlueZ controller is unavailable', 'selected controller not powered or absent'],
     ['Exact local Bluetooth device not verified', 'device identity/status not verified'],
     ['cannot report persistent bonding status', 'persistent bond status unavailable'],
@@ -156,43 +158,75 @@ async function bluezOwner(bus, dbus) {
     }
     return name;
 }
+/** Check only explicit BlueZ status. Unknown status is not evidence of external activity. */
+function externalActivity(objects, adapterPath, ownDevicePath) {
+    const adapter = objects[adapterPath]?.[ADAPTER];
+    const discovering = value(adapter, 'Discovering');
+    if (value(adapter, 'Powered') !== true || typeof discovering !== 'boolean') {
+        throw fail('BONDING_UNAVAILABLE', 'Selected BlueZ controller is unavailable');
+    }
+    let busy = discovering;
+    if (ownDevicePath && value(objects[ownDevicePath]?.[DEVICE], 'Connected') !== false) {
+        throw fail('BONDING_RECOVERY_REQUIRED', 'BlueZ pairing link is still open or unverified');
+    }
+    for (const [path, props] of Object.entries(objects)) {
+        if (!path.startsWith(`${adapterPath}/dev_`) || !props[DEVICE] || path === ownDevicePath) {
+            continue;
+        }
+        const connected = value(props[DEVICE], 'Connected');
+        if (typeof connected !== 'boolean') {
+            throw fail('BONDING_UNAVAILABLE', 'Local Bluetooth controller has an active or unverified BlueZ connection');
+        }
+        busy ||= connected;
+    }
+    return busy;
+}
 function verifyNoLinks(objects, adapterPath) {
     if (Object.entries(objects).some(([path, props]) => path.startsWith(`${adapterPath}/dev_`) && props[DEVICE] && value(props[DEVICE], 'Connected') !== false)) {
         throw fail('BONDING_BUSY', 'Local Bluetooth controller has an active or unverified BlueZ connection');
     }
 }
 function verifyIdle(objects, adapterPath) {
-    verifyNoLinks(objects, adapterPath);
-    const adapter = objects[adapterPath]?.[ADAPTER];
-    if (value(adapter, 'Powered') !== true) {
-        throw fail('BONDING_UNAVAILABLE', 'Selected BlueZ controller is unavailable');
-    }
-    if (value(adapter, 'Discovering') !== false) {
-        throw fail('BONDING_BUSY', 'Selected BlueZ controller is already discovering devices');
+    if (externalActivity(objects, adapterPath)) {
+        throw fail('BONDING_BUSY', 'Selected BlueZ controller has external discovery or connections');
     }
 }
 /**
  * BlueZ may acknowledge StopDiscovery/Disconnect before publishing the idle state.
  * Retry only read-only verification of the same controller for a bounded period.
- * Persistent external activity still prevents handover.
+ * After our own work is verified gone, confirmed external activity can defer reopening.
  */
-async function verifyIdleSettled(manage, adapterPath) {
+async function verifyIdleSettled(manage, adapterPath, ownDevicePath, allowExternal = false) {
     const deadline = Date.now() + 2500;
     for (;;) {
         try {
-            verifyIdle(await bounded(manage(), Math.max(1, deadline - Date.now()), 'BlueZ idle check timed out'), adapterPath);
-            return;
+            const objects = await bounded(manage(), Math.max(1, deadline - Date.now()), 'BlueZ idle check timed out');
+            const busy = externalActivity(objects, adapterPath, ownDevicePath);
+            if (!busy || allowExternal) {
+                return { objects, externalBusy: busy };
+            }
+            throw fail('BONDING_BUSY', 'Selected BlueZ controller has external discovery or connections');
         }
         catch (e) {
-            if (e?.code !== 'BONDING_BUSY' || Date.now() >= deadline) {
+            const code = e?.code;
+            if ((code !== 'BONDING_BUSY' && code !== 'BONDING_RECOVERY_REQUIRED') || Date.now() >= deadline) {
                 throw e;
             }
             await new Promise(resolve => setTimeout(resolve, Math.min(150, Math.max(1, deadline - Date.now()))));
         }
     }
 }
+function controllerAddress(objects, adapterPath, expected) {
+    const address = value(objects[adapterPath]?.[ADAPTER], 'Address');
+    if (typeof address !== 'string' ||
+        !/^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i.test(address) ||
+        (expected !== undefined && address.toLowerCase() !== expected.toLowerCase())) {
+        throw fail('BONDING_UNAVAILABLE', 'Selected BlueZ controller identity unavailable or changed');
+    }
+    return address.toLowerCase();
+}
 /** Read-only preflight before releasing the raw worker. Never starts BlueZ or discovery. */
-async function assertBluezControllerIdle(hci, dbusFactory = () => require('dbus-next')) {
+async function assertBluezControllerIdle(hci, dbusFactory = () => require('dbus-next'), signal, expectedAddress) {
     if (!Number.isSafeInteger(hci) || hci < 0) {
         throw fail('INVALID_ADDRESS', 'Invalid local Bluetooth controller');
     }
@@ -201,10 +235,13 @@ async function assertBluezControllerIdle(hci, dbusFactory = () => require('dbus-
         const dbus = dbusFactory();
         bus = dbus.systemBus();
         bus.on('error', () => undefined);
-        const owner = await bounded(bluezOwner(bus, dbus), CLEANUP_MS, 'BlueZ owner lookup timed out');
-        const root = await bounded(bus.getProxyObject(owner, '/'), CLEANUP_MS, 'BlueZ proxy lookup timed out');
-        const objects = (await bounded(Promise.resolve(root.getInterface(MANAGER).GetManagedObjects()), CLEANUP_MS, 'BlueZ controller status timed out'));
-        verifyIdle(objects, `/org/bluez/hci${hci}`);
+        const owner = await bounded(bluezOwner(bus, dbus), CLEANUP_MS, 'BlueZ owner lookup timed out', signal);
+        const root = await bounded(bus.getProxyObject(owner, '/'), CLEANUP_MS, 'BlueZ proxy lookup timed out', signal);
+        const objects = (await bounded(Promise.resolve(root.getInterface(MANAGER).GetManagedObjects()), CLEANUP_MS, 'BlueZ controller status timed out', signal));
+        const path = `/org/bluez/hci${hci}`;
+        const address = controllerAddress(objects, path, expectedAddress);
+        verifyIdle(objects, path);
+        return address;
     }
     catch (error) {
         if (error instanceof Error && 'code' in error) {
@@ -272,16 +309,22 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
     let cancelPairing;
     let unregister;
     let restorePairable;
-    let checkIdle;
     let pairDispatched = false;
+    let pairLinkCleared = false;
+    let discoveryStartPending = false;
+    let agentRegisterPending = false;
+    let resumeDeferred = false;
     let manager;
     let owner;
+    let selectedController = options.controllerAddress;
     const call = (path, iface) => bus.getProxyObject(owner, path).then(object => object.getInterface(iface));
     const manage = async () => {
         if (!manager) {
             throw fail('BONDING_UNAVAILABLE', 'BlueZ object manager unavailable');
         }
-        return (await manager.GetManagedObjects());
+        const objects = (await manager.GetManagedObjects());
+        selectedController = controllerAddress(objects, adapterPath, selectedController);
+        return objects;
     };
     const verifyDevice = (objects) => {
         const properties = objects[devicePath]?.[DEVICE];
@@ -300,7 +343,6 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         assertActive();
         startStage('objectManager');
         manager = await call('/', MANAGER);
-        checkIdle = () => verifyIdleSettled(manage, adapterPath);
         startStage('initialIdle');
         let objects = await manage();
         verifyIdle(objects, adapterPath);
@@ -360,8 +402,12 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         assertActive();
         // Closing our bus releases even a session whose reply races cancellation.
         startStage('startDiscovery');
+        discoveryStartPending = true;
         await adapter.StartDiscovery();
-        stopDiscovery = () => adapter.StopDiscovery();
+        stopDiscovery = async () => {
+            await adapter.StopDiscovery();
+            discoveryStartPending = false;
+        };
         assertActive();
         startStage('freshAdvertisement');
         const until = Date.now() + DISCOVERY_MS;
@@ -439,8 +485,12 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         assertActive();
         bus.export(agentPath, new Agent());
         startStage('registerAgent');
+        agentRegisterPending = true;
         await agentManager.RegisterAgent(agentPath, 'NoInputNoOutput');
-        unregister = () => agentManager.UnregisterAgent(agentPath);
+        unregister = async () => {
+            await agentManager.UnregisterAgent(agentPath);
+            agentRegisterPending = false;
+        };
         assertActive();
         const get = async (name) => (await adapterProps.Get(ADAPTER, name))?.value;
         const setTimeoutProperty = (seconds) => adapterProps.Set(ADAPTER, 'PairableTimeout', new dbus.Variant('u', seconds));
@@ -554,17 +604,19 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         // connect. Never disconnect a pre-existing or different device.
         if (value(objects[devicePath]?.[DEVICE], 'Connected') === true) {
             startStage('disconnectPairingLink');
-            await device.Disconnect();
+            try {
+                await device.Disconnect();
+            }
+            catch (error) {
+                throw fail('BONDING_RECOVERY_REQUIRED', 'Could not verify pairing link disconnect', error);
+            }
         }
         assertActive();
         startStage('verifyFinalIdle');
-        await verifyIdleSettled(manage, adapterPath);
-        objects = await manage();
-        if (value(objects[devicePath]?.[DEVICE], 'Connected') !== false) {
-            throw fail('BONDING_RECOVERY_REQUIRED', 'BlueZ pairing link is still open');
-        }
-        verifyIdle(objects, adapterPath);
+        const settled = await verifyIdleSettled(manage, adapterPath, devicePath, true);
+        objects = settled.objects;
         const final = status(verifyDevice(objects));
+        pairLinkCleared = true;
         if (!final.paired || !final.bonded) {
             throw fail('BONDING_FAILED', 'Persistent bond not verified');
         }
@@ -603,8 +655,23 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         await clean('cleanupDiscovery', stopDiscovery);
         await clean('restorePairable', restorePairable);
         await clean('unregisterAgent', unregister);
+        if (discoveryStartPending || agentRegisterPending) {
+            cleanupError ??= new Error('Own BlueZ discovery or agent teardown is unverified');
+        }
         if (manager || pairDispatched) {
-            await clean('cleanupIdle', checkIdle);
+            await clean('cleanupIdle', async () => {
+                const settled = await verifyIdleSettled(manage, adapterPath, pairDispatched && !pairLinkCleared ? devicePath : undefined, true);
+                if (pairDispatched) {
+                    verifyDevice(settled.objects);
+                }
+                if (result?.newlyBonded) {
+                    const verified = status(verifyDevice(settled.objects));
+                    if (!verified.paired || !verified.bonded) {
+                        throw fail('BONDING_RECOVERY_REQUIRED', 'Persistent bond not verified');
+                    }
+                }
+                resumeDeferred = settled.externalBusy;
+            });
         }
         else {
             // The caller already released the raw HCI worker when entering
@@ -625,11 +692,15 @@ async function pairLocalBluez(hci, address, options, dbusFactory = () => require
         throw fail('BONDING_RECOVERY_REQUIRED', 'Could not verify clean BlueZ teardown; check controller before use', cleanupError);
     }
     if (!result) {
-        if (error instanceof Error && 'code' in error) {
-            throw error;
+        const failure = error instanceof Error && 'code' in error
+            ? error
+            : fail('BONDING_FAILED', error instanceof Error ? error.message : 'BlueZ pairing failed', error);
+        // Never allow an ambiguous own failure to become recoverable external activity.
+        if (resumeDeferred && failure.code !== 'BONDING_RECOVERY_REQUIRED') {
+            Object.assign(failure, { resumeDeferred: true });
         }
-        throw fail('BONDING_FAILED', error instanceof Error ? error.message : 'BlueZ pairing failed', error);
+        throw failure;
     }
-    return result;
+    return resumeDeferred ? { ...result, resumeDeferred: true } : result;
 }
 //# sourceMappingURL=bluez-pair.js.map

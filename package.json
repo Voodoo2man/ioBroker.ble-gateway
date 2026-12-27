@@ -34,7 +34,7 @@
   },
   "optionalDependencies": {
     "@stoprocent/bluetooth-hci-socket": "^2.3.0",
-    "dbus-next": "npm:@tanislav000/dbus-next@^0.10.7"
+    "dbus-next": "npm:@tanislav000/dbus-next@0.10.7"
   },
   "devDependencies": {
     "@alcalzone/release-script": "^5.2.1",

@@ -14,6 +14,7 @@ function harness({ paired = false, bonded = false, pairable = true, discover = f
     const calls = [];
     const variant = (signature, value) => ({ signature, value });
     const adapterProps = {
+        Address: variant('s', '01:02:03:04:05:06'),
         Powered: variant('b', true),
         Discovering: variant('b', discover),
         Pairable: variant('b', pairable),
@@ -84,7 +85,7 @@ function harness({ paired = false, bonded = false, pairable = true, discover = f
         DBusError: Error,
         interface: { Interface: class { static configureMembers() {} } },
     });
-    return { calls, factory, deviceProps, adapterProps, interfaces };
+    return { calls, factory, deviceProps, adapterProps, interfaces, objects };
 }
 
 describe('scoped BlueZ pairing in maintenance mode', function () {
@@ -105,7 +106,7 @@ describe('scoped BlueZ pairing in maintenance mode', function () {
     });
     it('rejects a controller with another connected BlueZ device', async () => {
         const { calls, factory } = harness({ externalConnected: true });
-        await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), { code: 'BONDING_RECOVERY_REQUIRED' });
+        await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), { code: 'BONDING_BUSY', resumeDeferred: true });
         assert.deepEqual(calls, ['bus-close']);
     });
     it('refuses mismatched device name', async () => {
@@ -115,7 +116,7 @@ describe('scoped BlueZ pairing in maintenance mode', function () {
     });
     it('rejects existing discovery session without touching its scan filter', async () => {
         const { calls, factory } = harness({ discover: true });
-        await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), { code: 'BONDING_RECOVERY_REQUIRED' });
+        await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), { code: 'BONDING_BUSY', resumeDeferred: true });
         assert.equal(calls.includes('scan'), false);
         assert.equal(calls.includes('filter'), false);
         assert.equal(calls.includes('scan-stop'), false);
@@ -206,6 +207,88 @@ describe('scoped BlueZ pairing in maintenance mode', function () {
         assert.ok(events.some(e => e.stage === 'pair' && e.state === 'failed'));
         assert.ok(events.some(e => e.stage === 'cancelPairing' && e.state === 'failed' && e.detail === 'operation not permitted'));
         assert.ok(!JSON.stringify(events).includes('PRIVATE-SENSOR'));
+    });
+
+    it('reports the verified bond even when another BlueZ scan or connection starts after Pair', async () => {
+        for (const kind of ['discovery', 'connection']) {
+            const { calls, factory, interfaces, adapterProps, objects } = harness();
+            const foreignPath = `${ADAPTER}/dev_00_00_00_00_00_01`;
+            const pair = interfaces[D].Pair;
+            interfaces[D].Pair = async () => {
+                await pair();
+                if (kind === 'discovery') adapterProps.Discovering.value = true;
+                else objects[foreignPath] = {[D]: {Connected: {value: true}}};
+            };
+            assert.deepEqual(await pairLocalBluez(0, ADDRESS, {}, factory), {
+                paired: true, bonded: true, newlyBonded: true, resumeDeferred: true,
+            });
+            assert.equal(calls.filter(c => c === 'disconnect').length, 1);
+            assert.equal(calls.filter(c => c === 'scan-stop').length, 1);
+            assert.ok(calls.includes('unregister'));
+            if (kind === 'connection') assert.equal(objects[foreignPath][D].Connected.value, true);
+            else assert.equal(adapterProps.Discovering.value, true);
+        }
+    });
+
+    it('treats a new connection to the bonded target after verified own disconnect as external activity', async () => {
+        const { calls, factory, interfaces, deviceProps } = harness();
+        const unregister = interfaces['org.bluez.AgentManager1'].UnregisterAgent;
+        interfaces['org.bluez.AgentManager1'].UnregisterAgent = async () => {
+            await unregister();
+            // Pair and its disconnect already completed; the link now belongs to another client.
+            deviceProps.Connected.value = true;
+        };
+        assert.deepEqual(await pairLocalBluez(0, ADDRESS, {}, factory), {
+            paired: true, bonded: true, newlyBonded: true, resumeDeferred: true,
+        });
+        assert.equal(calls.filter(c => c === 'disconnect').length, 1);
+        assert.equal(deviceProps.Connected.value, true);
+        await assert.rejects(assertBluezControllerIdle(0, factory), {code: 'BONDING_BUSY'});
+        deviceProps.Connected.value = false;
+        await assertBluezControllerIdle(0, factory);
+    });
+
+    it('returns the original failed Pair with deferred resume after a clean teardown and external discovery', async () => {
+        const { calls, factory, interfaces, adapterProps } = harness();
+        interfaces[D].Pair = async () => {
+            adapterProps.Discovering.value = true;
+            throw Object.assign(new Error('authentication failed'), {type: 'org.bluez.Error.AuthenticationFailed', reply: {sender: ':1.23'}});
+        };
+        await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), {code: 'BONDING_FAILED', resumeDeferred: true});
+        assert.equal(calls.includes('cancel'), false);
+        assert.equal(calls.includes('disconnect'), false);
+        assert.ok(calls.includes('unregister'));
+    });
+
+    it('does not reclassify own cleanup failure or unknown target link as external activity', async () => {
+        for (const kind of ['disconnect', 'unregister', 'unknown-target']) {
+            const { factory, interfaces, adapterProps, deviceProps } = harness();
+            const pair = interfaces[D].Pair;
+            interfaces[D].Pair = async () => {
+                await pair();
+                adapterProps.Discovering.value = true;
+                if (kind === 'unknown-target') delete deviceProps.Connected;
+            };
+            if (kind === 'disconnect') {
+                interfaces[D].Disconnect = async () => { deviceProps.Connected.value = false; throw Error('own disconnect failed'); };
+            }
+            if (kind === 'unregister') {
+                interfaces['org.bluez.AgentManager1'].UnregisterAgent = async () => { throw Error('agent cleanup failed'); };
+            }
+            await assert.rejects(pairLocalBluez(0, ADDRESS, {}, factory), error => {
+                assert.equal(error.code, 'BONDING_RECOVERY_REQUIRED');
+                assert.notEqual(error.resumeDeferred, true);
+                return true;
+            });
+        }
+    });
+
+    it('checks the exact controller identity and refuses unknown activity status on read-only resume', async () => {
+        const { factory, adapterProps } = harness();
+        assert.equal(await assertBluezControllerIdle(0, factory), '01:02:03:04:05:06');
+        await assert.rejects(assertBluezControllerIdle(0, factory, undefined, '11:12:13:14:15:16'), {code: 'BONDING_UNAVAILABLE'});
+        delete adapterProps.Discovering;
+        await assert.rejects(assertBluezControllerIdle(0, factory), {code: 'BONDING_UNAVAILABLE'});
     });
 
     it('never overwrites pairing settings changed externally during pairing', async () => {
