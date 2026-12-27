@@ -21,7 +21,7 @@ import type {
 import { BleScanner, type Advertisement } from './lib/scanner';
 import { readHciInfos } from './lib/hci-info';
 import type { AdapterTimers } from './lib/timers';
-import { GattProxy, targetedGattDiscovery } from './lib/gatt-proxy';
+import { GattProxy } from './lib/gatt-proxy';
 import { RawControllerClient, type LocalGatt, type LocalScanner } from './lib/raw-controller-client';
 import { pairLocalBluez, assertBluezControllerIdle } from './lib/bluez-pair';
 import { bondingStatus } from './lib/bonding-status';
@@ -93,7 +93,7 @@ function radioIdOf(stateId: string): string {
 
 // Commands a client may have to know about beforehand (`getStatus`): an older
 // gateway does not answer a command it does not know.
-const FEATURES = ['gattWriteAndSubscribe', 'gattTargetedDiscovery'];
+const FEATURES = ['gattWriteAndSubscribe'];
 
 const GATT_COMMANDS = new Set([
     'gattConnect',
@@ -1961,16 +1961,7 @@ class BleGatewayAdapter extends Adapter {
             .trim()
             .toLowerCase();
         const discoverMs = Math.min(parseInt(String(payload?.discoverTimeoutMs), 10) || 15000, 60000);
-        const target = targetedGattDiscovery(payload);
-        if (target && payload.radio !== undefined && payload.radio !== LOCAL_RADIO) {
-            throw new Error('Targeted GATT discovery is supported only on the local controller');
-        }
-        const radioId = await this.pickRadio(
-            address,
-            target ? LOCAL_RADIO : payload?.radio,
-            discoverMs,
-            !!payload?.writeAndSubscribe,
-        );
+        const radioId = await this.pickRadio(address, payload?.radio, discoverMs, !!payload?.writeAndSubscribe);
         if (radioId === LOCAL_RADIO) {
             if (this.bondingTask) {
                 throw Object.assign(new Error('Local Bluetooth bonding in progress'), { code: 'BONDING_BUSY' });
