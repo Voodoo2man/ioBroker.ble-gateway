@@ -148,6 +148,7 @@
       "config": "json"
     },
     "compact": true,
+    "stopTimeout": 40000,
     "messagebox": true,
     "declareUsedResources": true,
     "tier": 3,
