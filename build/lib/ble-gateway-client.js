@@ -378,8 +378,6 @@ class BleGatewayClient {
             ...(opts.mtu ? { mtu: opts.mtu } : {}),
             ...(opts.radio ? { radio: opts.radio } : {}),
             ...(opts.writeAndSubscribe ? { writeAndSubscribe: true } : {}),
-            ...(opts.serviceUuid !== undefined ? { serviceUuid: opts.serviceUuid } : {}),
-            ...(opts.characteristicUuids !== undefined ? { characteristicUuids: opts.characteristicUuids } : {}),
         }, 
         // discovery + link + service discovery (10 s on the gateway) + margin
         discoverTimeoutMs + connectTimeoutMs + 15000);

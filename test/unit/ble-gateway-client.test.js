@@ -60,16 +60,18 @@ describe('BleGatewayClient', () => {
         performance.now = now;
     });
 
-    it('forwards opt-in GATT selectors but preserves the legacy payload', async () => {
+    it('uses the existing full-discovery GATT payload with standard options', async () => {
         const fake = fakeAdapter();
         answerAll(fake);
         const client = new BleGatewayClient(fake.adapter);
-        await client.gattConnect('aa:bb:cc:dd:ee:ff', { serviceUuid: 'fff0', characteristicUuids: ['fff1'] });
-        await client.gattConnect('aa:bb:cc:dd:ee:ff');
-        const [targeted, legacy] = fake.commands('gattConnect').map(r => r.message);
-        expect(targeted).to.deep.equal({ ...legacy, serviceUuid: 'fff0', characteristicUuids: ['fff1'] });
-        expect(legacy).to.not.have.property('serviceUuid');
-        expect(legacy).to.not.have.property('characteristicUuids');
+        await client.gattConnect('AA:BB:CC:DD:EE:FF', {
+            discoverTimeoutMs: 12000, connectTimeoutMs: 10000, mtu: 333,
+            radio: 'tablet', writeAndSubscribe: true,
+        });
+        expect(fake.commands('gattConnect').map(r => r.message)).to.deep.equal([{
+            address: 'aa:bb:cc:dd:ee:ff', discoverTimeoutMs: 12000, connectTimeoutMs: 10000,
+            mtu: 333, radio: 'tablet', writeAndSubscribe: true,
+        }]);
     });
 
     it('drops an invalid blePacket without calling the handler', async () => {
