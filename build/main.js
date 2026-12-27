@@ -28,6 +28,7 @@ const SCAN_SILENCE_MS = 60000;
 const POWER_LOSS_RESTART_MS = 15000;
 // Poll only BlueZ status while another client owns the released controller.
 const BONDING_RESUME_RETRY_MS = 2000;
+const BONDING_RESUME_WARN_MS = 5 * 60 * 1000;
 // The value of `hciDevice` for "no controller of its own, only remote radios".
 const NO_CONTROLLER = 'none';
 // "ble-gateway.0.radios.<id>.allowGatt" → "<id>"
@@ -881,8 +882,19 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                     }
                     // Our own cleanup was already verified. Any unavailable/uncertain read
                     // leaves the controller released, and the next read-only poll can recover.
-                    if (error?.code !== 'BONDING_BUSY') {
+                    const busy = error?.code === 'BONDING_BUSY';
+                    if (!busy) {
                         this.log.debug('Local BlueZ controller idle status unavailable; retrying');
+                    }
+                    if (this.rawResumeDeferred === deferred &&
+                        !this.rawRecoveryRequired &&
+                        !deferred.warned &&
+                        Date.now() - deferred.waitingSince >= BONDING_RESUME_WARN_MS) {
+                        deferred.warned = true;
+                        const reason = busy
+                            ? 'external BlueZ discovery or active/unverified connections are still present'
+                            : 'the BlueZ controller idle status cannot be verified';
+                        this.log.warn(`Local Bluetooth scanning and GATT on hci${deferred.hci} remain paused after 5 minutes: ${reason}. Automatic recovery will continue when the controller is idle.`);
                     }
                     return;
                 }
@@ -1426,7 +1438,13 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                         }
                         if (!this.stopping && !this.rawRecoveryRequired) {
                             if (deferred) {
-                                this.rawResumeDeferred = { worker, hci, address: controllerAddress };
+                                this.rawResumeDeferred = {
+                                    worker,
+                                    hci,
+                                    address: controllerAddress,
+                                    waitingSince: Date.now(),
+                                    warned: false,
+                                };
                                 this.log.info('Local Bluetooth controller waiting for external BlueZ activity to end');
                             }
                             else {

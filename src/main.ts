@@ -78,6 +78,7 @@ const SCAN_SILENCE_MS = 60000;
 const POWER_LOSS_RESTART_MS = 15000;
 // Poll only BlueZ status while another client owns the released controller.
 const BONDING_RESUME_RETRY_MS = 2000;
+const BONDING_RESUME_WARN_MS = 5 * 60 * 1000;
 // js-controller's handlers of UI client subscriptions (not re-exported by adapter-core).
 type RadioSubscribeHandler = NonNullable<AdapterOptions['uiClientSubscribe']>;
 type UserInterfaceSubscribeInfo = Parameters<RadioSubscribeHandler>[0];
@@ -280,7 +281,13 @@ class BleGatewayAdapter extends Adapter {
     private bondingAddress?: string;
     private bondingOwner?: string;
     private rawRecoveryRequired = false;
-    private rawResumeDeferred?: { worker: RawControllerClient; hci: number; address?: string };
+    private rawResumeDeferred?: {
+        worker: RawControllerClient;
+        hci: number;
+        address?: string;
+        waitingSince: number;
+        warned: boolean;
+    };
     private rawResumeTimer?: ioBroker.Timeout;
     private rawResumeAbort?: AbortController;
     private rawResumeTask?: Promise<void>;
@@ -1017,8 +1024,23 @@ class BleGatewayAdapter extends Adapter {
                         }
                         // Our own cleanup was already verified. Any unavailable/uncertain read
                         // leaves the controller released, and the next read-only poll can recover.
-                        if ((error as { code?: string })?.code !== 'BONDING_BUSY') {
+                        const busy = (error as { code?: string })?.code === 'BONDING_BUSY';
+                        if (!busy) {
                             this.log.debug('Local BlueZ controller idle status unavailable; retrying');
+                        }
+                        if (
+                            this.rawResumeDeferred === deferred &&
+                            !this.rawRecoveryRequired &&
+                            !deferred.warned &&
+                            Date.now() - deferred.waitingSince >= BONDING_RESUME_WARN_MS
+                        ) {
+                            deferred.warned = true;
+                            const reason = busy
+                                ? 'external BlueZ discovery or active/unverified connections are still present'
+                                : 'the BlueZ controller idle status cannot be verified';
+                            this.log.warn(
+                                `Local Bluetooth scanning and GATT on hci${deferred.hci} remain paused after 5 minutes: ${reason}. Automatic recovery will continue when the controller is idle.`,
+                            );
                         }
                         return;
                     }
@@ -1594,7 +1616,13 @@ class BleGatewayAdapter extends Adapter {
                         }
                         if (!this.stopping && !this.rawRecoveryRequired) {
                             if (deferred) {
-                                this.rawResumeDeferred = { worker, hci, address: controllerAddress };
+                                this.rawResumeDeferred = {
+                                    worker,
+                                    hci,
+                                    address: controllerAddress,
+                                    waitingSince: Date.now(),
+                                    warned: false,
+                                };
                                 this.log.info('Local Bluetooth controller waiting for external BlueZ activity to end');
                             } else {
                                 await worker.open(hci);

@@ -256,7 +256,10 @@ reported as successful even if another BlueZ client starts scanning or connects
 a different device during pairing. Once the gateway has verified its own
 cleanup, it waits in the background for the controller to become idle and then
 resumes local operation without interrupting the other client. Local
-subscriptions are retained and remote radios remain available.
+subscriptions are retained and remote radios remain available. If the local
+controller is still waiting after approximately five minutes, the gateway logs
+a warning explaining why local scanning and GATT are paused; automatic recovery
+continues without interrupting other BlueZ clients.
 
 If the gateway cannot verify teardown of its own pairing or worker, it reports
 `BONDING_RECOVERY_REQUIRED` and keeps the local controller blocked until the host

@@ -532,6 +532,51 @@ describe('suppliers in the adapter', () => {
                     expect(adapter.rawRecoveryRequired).to.equal(false);
                 }
             });
+            it('warns once after five minutes of foreign activity, keeps retrying, and resets after recovery', async () => {
+                let now = Date.now();
+                Date.now = () => now;
+                const warnings = () => adapter.logs.filter(line =>
+                    line.startsWith('warn: Local Bluetooth scanning and GATT'));
+                for (let episode = 0; episode < 2; episode++) {
+                    if (episode > 0) {
+                        adapter.handleAdvertisement({address: ADDRESS, addressType: 'public', rssi: -50, localName: 'Fixture', connectable: true});
+                    }
+                    const start = now;
+                    expect((await defer()).ok).to.equal(true);
+                    bluez.assertBluezControllerIdle = async () => { throw busy(); };
+                    now = start + 299999;
+                    await tick();
+                    expect(warnings()).to.have.length(episode);
+                    now = start + 300000;
+                    await tick();
+                    expect(warnings()).to.have.length(episode + 1);
+                    expect(warnings()[episode]).to.include('external BlueZ discovery or active/unverified connections');
+                    now = start + 600000;
+                    await tick();
+                    expect(warnings()).to.have.length(episode + 1);
+                    expect(adapter.rawRecoveryRequired).to.equal(false);
+                    bluez.assertBluezControllerIdle = async () => '01:02:03:04:05:06';
+                    await tick();
+                    expect(adapter.rawResumeDeferred).to.equal(undefined);
+                    expect(adapter.states.get(`${NS}.info.connection`)).to.equal(true);
+                }
+            });
+            it('warns about an unverifiable idle status without claiming a foreign connection', async () => {
+                const start = Date.now();
+                let now = start;
+                Date.now = () => now;
+                await defer();
+                bluez.assertBluezControllerIdle = async () => {
+                    throw Object.assign(Error('unknown'), {code: 'BONDING_UNAVAILABLE'});
+                };
+                now += 300000;
+                await tick();
+                const warnings = adapter.logs.filter(line => line.startsWith('warn: Local Bluetooth scanning and GATT'));
+                expect(warnings).to.have.length(1);
+                expect(warnings[0]).to.include('idle status cannot be verified');
+                expect(adapter.rawRecoveryRequired).to.equal(false);
+                expect(resumeTimer).not.to.equal(undefined);
+            });
             it('preserves failed pairing results without leaking internal deferred state, and does not scan after last unsubscribe', async () => {
                 expect(await defer(true)).to.deep.equal({error: 'pair failed', code: 'BONDING_FAILED'});
                 await message('owner.0', 'unsubscribe', {subscriptionId: 's'});
