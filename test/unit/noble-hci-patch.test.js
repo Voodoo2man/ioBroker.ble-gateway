@@ -146,6 +146,48 @@ describe('noble HCI patch', () => {
         expect(acl.encryptCalls).to.equal(1);
         expect(attErrors).to.have.length(0);
         expect(gatt._currentCommand).to.not.equal(null);
+        acl.emit('encrypt', 1);
+        expect(acl.sent).to.deep.equal(['12100001', '12100001']);
+        acl.emit('encrypt', 1); // e.g. a key refresh: the request is no longer waiting for it
+        expect(acl.sent).to.have.length(2);
+    });
+
+    it('does not repeat a request that is only pending when the link becomes encrypted', () => {
+        // Services of an Easee charger. The link is encrypted without a rejected request.
+        const { gatt, acl, respond } = makeGatt(333);
+        gatt._services = {};
+        gatt._characteristics = {};
+        const found = {};
+        gatt.on('servicesDiscover', (_a, uuids) => uuids.forEach(uuid => gatt.discoverCharacteristics(uuid, [])));
+        gatt.on('characteristicsDiscover', (_a, service, list) => (found[service] = list.map(c => c.uuid)));
+        gatt.discoverServices([]);
+        acl.emit('encrypt', 1);
+        expect(acl.sent).to.deep.equal(['100100ffff0028']);
+        respond('110601000500011814001e000018');
+        respond('11142800ffffbc4455f9ef0847c9bc2e9797062331be');
+        expect(acl.sent.slice(1)).to.deep.equal(['101f00ffff0028', '08010005000328']);
+        respond('09070200200300052a'); // handle 2: 2a05
+        respond('09071500021600002a'); // handle 0x15: 2a00
+        respond('091529001a2a00014455f9ef0847c9bc2e9797062331be'); // handle 0x29: the vendor's
+        // noble asks for the rest of each service, there is none
+        expect(acl.sent.slice(3)).to.deep.equal(['0814001e000328', '082800ffff0328', '08040005000328']);
+        respond('010804000a');
+        respond('010817000a');
+        respond('01082b000a');
+        expect(found).to.deep.equal({
+            1801: ['2a05'],
+            1800: ['2a00'],
+            be31230697972ebcc94708eff95544bc: ['be31230697972ebcc94708eff9554401'],
+        });
+        expect(gatt._currentCommand).to.equal(null);
+    });
+
+    it('survives an encryption change while no request is pending', () => {
+        const { gatt, acl } = makeGatt(256);
+        acl.emit('encrypt', 1);
+        acl.emit('encrypt', 0);
+        expect(gatt._security).to.equal('medium');
+        expect(acl.sent).to.deep.equal([]);
     });
 
     it('names ATT errors', () => {

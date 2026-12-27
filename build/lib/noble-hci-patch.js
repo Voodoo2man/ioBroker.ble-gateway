@@ -15,6 +15,12 @@
 //    remaining parts and executed the write, which commits partial data. The
 //    rest of that long write is dropped now and the prepared writes are
 //    cancelled.
+// 4. Encryption: when the link becomes encrypted, noble sends the pending
+//    request again, which is right only if the device rejected it for missing
+//    encryption. If the encryption was started otherwise, the device answers
+//    both copies, and from then on every response completes the request after
+//    the one it belongs to: the service discovery listed characteristics under
+//    the wrong service. Only a rejected request is sent again now.
 //
 // The patch touches private prototypes of noble. It checks them first and
 // leaves noble alone if they changed; the proxy then works as before (errors
@@ -93,6 +99,7 @@ function applyNobleHciPatch(gattPrototype) {
         '_queueCommand',
         'longWrite',
         'onAclStreamData',
+        'onAclStreamEncrypt',
         'executeWriteRequest',
         'writeAtt',
         'emit',
@@ -104,6 +111,8 @@ function applyNobleHciPatch(gattPrototype) {
     const longWrites = new WeakMap();
     // Commands the patch queues itself: their errors are nobody's business.
     const internal = new WeakSet();
+    // Requests the device rejected until the link is encrypted.
+    const awaitingEncryption = new WeakSet();
     const originalLongWrite = proto.longWrite;
     const originalOnAclStreamData = proto.onAclStreamData;
     proto.exchangeMtu = function () {
@@ -147,7 +156,8 @@ function applyNobleHciPatch(gattPrototype) {
         const code = data[4];
         if ((code === ATT_ECODE_AUTHENTICATION || code === ATT_ECODE_AUTHORIZATION || code === ATT_ECODE_INSUFF_ENC) &&
             this._security !== 'medium') {
-            // noble encrypts the link and sends the request again
+            // noble encrypts the link, then the request is sent again (onAclStreamEncrypt)
+            awaitingEncryption.add(cmd.buffer);
             originalOnAclStreamData.call(this, cid, data);
             return;
         }
@@ -177,6 +187,16 @@ function applyNobleHciPatch(gattPrototype) {
         }
         finally {
             startQueued(this);
+        }
+    };
+    proto.onAclStreamEncrypt = function (encrypt) {
+        if (!encrypt) {
+            return;
+        }
+        this._security = 'medium';
+        const pending = this._currentCommand?.buffer;
+        if (pending && awaitingEncryption.delete(pending)) {
+            this.writeAtt(pending);
         }
     };
     Object.defineProperty(proto, PATCHED, { value: true });

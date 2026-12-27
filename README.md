@@ -375,7 +375,7 @@ service UUID as plain string, like before.
 
 | State                | Type    | Description                              |
 |----------------------|---------|------------------------------------------|
-| `info.connection`    | boolean | Controller open and scanning             |
+| `info.connection`    | boolean | Bluetooth scanning, active GATT connection, or remote source with no local controller |
 | `info.subscribers`   | number  | Number of subscribed adapters            |
 | `info.subscriptions` | string  | JSON list of active subscriptions        |
 | `info.connections`   | number  | Open GATT connections                    |
@@ -396,6 +396,9 @@ service UUID as plain string, like before.
    ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
+* (@Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
+* (@GermanBluefox) The connection indicator turns green again when a lost Bluetooth controller is back; before, it stayed red until the next subscription
+* (@GermanBluefox) GATT on the own controller: a request is no longer sent twice when the link becomes encrypted while it is pending; the answers were then assigned to the wrong requests, and the service discovery listed characteristics under a wrong service (seen with an Easee charger)
 * (@SimonFischer04) The own controller delivers an advertisement and its scan response separately; before, the manufacturer data of the scan response replaced the one of the advertisement (e.g. the measurement of a Govee H5075). Subscribers without `minIntervalMs` get two to three times as many packets; set it if you do not need every one
 
 ### 0.5.0 (2026-12-26)

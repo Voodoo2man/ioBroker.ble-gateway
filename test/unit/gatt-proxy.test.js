@@ -96,6 +96,20 @@ describe('GATT proxy', () => {
         await proxy.disconnectAll();
     });
 
+    it('returns a full inventory under the original service UUIDs', async () => {
+        let discoveryCalls = 0;
+        peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+            discoveryCalls++;
+            return { characteristics: [peripheral.ch, { uuid: '2a00', _serviceUuid: '1800', properties: ['read'] }] };
+        };
+        const result = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+        expect(discoveryCalls).to.equal(1);
+        expect(result.characteristics).to.deep.equal([
+            { serviceUuid: 'fff0', uuid: 'fff1', properties: ['read', 'write', 'writeWithoutResponse', 'notify'] },
+            { serviceUuid: '1800', uuid: '2a00', properties: ['read'] },
+        ]);
+    });
+
     describe('MTU', () => {
         it('reports the MTU of the link and requests noble’s default without `mtu`', async () => {
             const r = await proxy.connect(OWNER, { address: ADDRESS });

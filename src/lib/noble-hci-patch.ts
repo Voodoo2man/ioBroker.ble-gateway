@@ -14,6 +14,12 @@
 //    remaining parts and executed the write, which commits partial data. The
 //    rest of that long write is dropped now and the prepared writes are
 //    cancelled.
+// 4. Encryption: when the link becomes encrypted, noble sends the pending
+//    request again, which is right only if the device rejected it for missing
+//    encryption. If the encryption was started otherwise, the device answers
+//    both copies, and from then on every response completes the request after
+//    the one it belongs to: the service discovery listed characteristics under
+//    the wrong service. Only a rejected request is sent again now.
 //
 // The patch touches private prototypes of noble. It checks them first and
 // leaves noble alone if they changed; the proxy then works as before (errors
@@ -69,6 +75,7 @@ interface HciGatt {
     mtuRequest(mtu: number): Buffer;
     executeWriteRequest(handle: number, cancelPreparedWrites: boolean): Buffer;
     writeAtt(data: Buffer): void;
+    onAclStreamEncrypt(encrypt: unknown): void;
     emit(event: string, ...args: unknown[]): boolean;
 }
 
@@ -138,6 +145,7 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
         '_queueCommand',
         'longWrite',
         'onAclStreamData',
+        'onAclStreamEncrypt',
         'executeWriteRequest',
         'writeAtt',
         'emit',
@@ -150,6 +158,8 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
     const longWrites = new WeakMap<Buffer, LongWrite>();
     // Commands the patch queues itself: their errors are nobody's business.
     const internal = new WeakSet<Buffer>();
+    // Requests the device rejected until the link is encrypted.
+    const awaitingEncryption = new WeakSet<Buffer>();
 
     const originalLongWrite = proto.longWrite as (this: HciGatt, ...args: unknown[]) => void;
     const originalOnAclStreamData = proto.onAclStreamData as (this: HciGatt, cid: number, data: Buffer) => void;
@@ -207,7 +217,8 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
             (code === ATT_ECODE_AUTHENTICATION || code === ATT_ECODE_AUTHORIZATION || code === ATT_ECODE_INSUFF_ENC) &&
             this._security !== 'medium'
         ) {
-            // noble encrypts the link and sends the request again
+            // noble encrypts the link, then the request is sent again (onAclStreamEncrypt)
+            awaitingEncryption.add(cmd.buffer);
             originalOnAclStreamData.call(this, cid, data);
             return;
         }
@@ -238,6 +249,17 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
             cmd.callback(data);
         } finally {
             startQueued(this);
+        }
+    };
+
+    proto.onAclStreamEncrypt = function (this: HciGatt, encrypt: unknown): void {
+        if (!encrypt) {
+            return;
+        }
+        this._security = 'medium';
+        const pending = this._currentCommand?.buffer;
+        if (pending && awaitingEncryption.delete(pending)) {
+            this.writeAtt(pending);
         }
     };
 
