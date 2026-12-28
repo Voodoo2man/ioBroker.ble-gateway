@@ -486,6 +486,9 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
 ### **WORK IN PROGRESS**
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
 
+### 0.5.2 (2026-12-28)
+* (@GermanBluefox) New logo: the adapter used the logo of the wattcycle adapter by mistake
+
 ### 0.5.1 (2026-12-27)
 * (@Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
 * (@GermanBluefox) The connection indicator turns green again when a lost Bluetooth controller is back; before, it stayed red until the next subscription
@@ -506,12 +509,6 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
 ### 0.4.0 (2026-12-21)
 * (@GermanBluefox) GATT proxy: new command `gattWriteAndSubscribe` writes a characteristic and subscribes to another one on the write response, in one step on the own controller and in the app of a remote radio. Matter devices need it for their handshake (BTP). `getStatus` lists it in `features`, `gattConnect` accepts `writeAndSubscribe` to pass over radios that cannot do it
 * (@GermanBluefox) `unsubscribe` without a subscription id also closes the GATT connections made through remote radios
-
-### 0.3.0 (2026-12-17)
-* (@GermanBluefox) Remote radios: apps (ioBroker.visu for Android) register through the web adapter's socket and deliver the advertisements they receive; subscribers get them like those of the own controller, `blePacket.radio` names the radio
-* (@GermanBluefox) New Bluetooth adapter setting "None": the gateway uses only remote radios and needs no Bluetooth on the host
-* (@GermanBluefox) `getStatus` lists the remote radios; new states `info.radios` and `radios.<id>.connected`
-* (@GermanBluefox) GATT through remote radios: a radio that offers it and that the user allowed (`radios.<id>.allowGatt`) connects devices for the gateway; `gattConnect` keeps a device the own controller hears on it unless a radio hears it 10 dB louder, takes a radio where the own controller does not hear it, or the one named in `radio`
 
 Older changes are in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
